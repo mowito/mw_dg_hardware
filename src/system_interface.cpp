@@ -59,6 +59,10 @@ hardware_interface::SystemInterface::CallbackReturn SystemInterface::on_init(
   current_limit_flag_.resize(info_.joints.size(), 0);
   current_integral_.resize(info_.joints.size(), 0.0);
   motor_dir_.resize(info_.joints.size(), 1);
+  previous_positions_.resize(info_.joints.size(), 0.0);
+  velocity_filtered_.resize(info_.joints.size(), 0.0);
+  has_previous_positions_.store(false);
+  velocity_filter_alpha_ = 0.3;
 
   // Initialize connection status
   connection_status_ = 0.0;
@@ -128,6 +132,16 @@ hardware_interface::SystemInterface::CallbackReturn SystemInterface::on_init(
 
   if (info.hardware_parameters.find("IO") != info.hardware_parameters.end()) {
     io_enabled_ = info.hardware_parameters.at("IO") == "true";
+  }
+
+  if (info.hardware_parameters.find("velocity_filter_alpha") != info.hardware_parameters.end()) {
+    try {
+      velocity_filter_alpha_ =
+          std::stod(info.hardware_parameters.at("velocity_filter_alpha"));
+    } catch (...) {
+      RCLCPP_WARN(rclcpp::get_logger("SystemInterface"),
+                  "Invalid velocity_filter_alpha, using default 0.3");
+    }
   }
 
   // Initialize model-specific settings
@@ -497,6 +511,12 @@ SystemInterface::on_deactivate(
     executor_->cancel();
   }
 
+  // Detach any in-flight background reconnection thread so it doesn't
+  // abort the process via std::terminate when this object is destroyed.
+  if (reconnect_thread_.joinable()) {
+    reconnect_thread_.detach();
+  }
+
   if (delto_client_) {
     delto_client_->Disconnect();
   }
@@ -629,6 +649,12 @@ SystemInterface::on_shutdown(
     executor_->cancel();
   }
 
+  // Detach any in-flight background reconnection thread so it doesn't
+  // abort the process via std::terminate when this object is destroyed.
+  if (reconnect_thread_.joinable()) {
+    reconnect_thread_.detach();
+  }
+
   if (delto_client_) {
     delto_client_->Disconnect();
   }
@@ -641,7 +667,7 @@ SystemInterface::on_shutdown(
 
 SystemInterface::return_type SystemInterface::read(
     [[maybe_unused]] const rclcpp::Time& time,
-    [[maybe_unused]] const rclcpp::Duration& period) {
+    const rclcpp::Duration& period) {
   try {
     if (!delto_client_) {
       RCLCPP_ERROR(rclcpp::get_logger("SystemInterface"), "Client is not initialized");
@@ -673,6 +699,10 @@ SystemInterface::return_type SystemInterface::read(
               is_connected_.store(true);
               connection_status_ = 1.0;
               reconnecting_.store(false);
+              // Discard the stale position-derivative velocity estimate -
+              // the position read right after reconnecting may jump
+              // relative to the last one before the disconnect.
+              has_previous_positions_.store(false);
               RCLCPP_INFO(rclcpp::get_logger("SystemInterface"),
                           "Reconnected successfully on attempt %d", attempt);
               return;
@@ -704,9 +734,23 @@ SystemInterface::return_type SystemInterface::read(
     // Validate and copy joint data
     if (received_data.joint.size() >= positions_.size()) {
       positions_ = received_data.joint;
-    }
-    if (received_data.velocity.size() >= velocities_.size()) {
-      velocities_ = received_data.velocity;
+
+      // Derive velocity from consecutive position readings rather than
+      // using received_data.velocity (firmware's native RPM feedback) -
+      // see previous_positions_ comment in system_interface.hpp for why.
+      const double dt = period.seconds();
+      if (has_previous_positions_.load() && dt > 0.0) {
+        for (size_t i = 0; i < positions_.size(); ++i) {
+          const double raw_velocity =
+              (positions_[i] - previous_positions_[i]) / dt;
+          velocity_filtered_[i] =
+              velocity_filter_alpha_ * raw_velocity +
+              (1.0 - velocity_filter_alpha_) * velocity_filtered_[i];
+        }
+        velocities_ = velocity_filtered_;
+      }
+      previous_positions_ = positions_;
+      has_previous_positions_.store(true);
     }
     if (received_data.current.size() >= efforts_.size()) {
       current_ = received_data.current;

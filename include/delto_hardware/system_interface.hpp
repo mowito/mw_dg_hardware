@@ -179,6 +179,24 @@ class SystemInterface : public hardware_interface::SystemInterface {
   std::vector<double> effort_commands_;
   std::vector<double> current_;
 
+  // Velocity is derived from consecutive position readings rather than the
+  // firmware's native velocity feedback: that feedback is a signed 8-bit RPM
+  // value (see DG-2F-M manual 5.2.2), i.e. steps of pi/30 rad/s (~0.1 rad/s)
+  // - far coarser than the small velocities MoveIt Servo commands for fine
+  // jogging, which makes a velocity-feedback PID (j_velpid) chatter/vibrate
+  // in a quantization-induced limit cycle. Position feedback is 16-bit
+  // (0.1 degree resolution), so differentiating it gives much finer
+  // effective velocity resolution; velocity_filter_alpha_ smooths the
+  // resulting numerical-derivative noise (EMA, 0 < alpha <= 1, smaller is
+  // smoother/laggier).
+  std::vector<double> previous_positions_;
+  std::vector<double> velocity_filtered_;
+  // Atomic: cleared from the background reconnect thread (see
+  // reconnect_thread_) to discard the stale derivative across a
+  // disconnect/reconnect position jump; read/set from read()'s RT thread.
+  std::atomic<bool> has_previous_positions_;
+  double velocity_filter_alpha_;
+
   // Current control
   std::vector<int> current_limit_flag_;
   std::vector<double> current_integral_;
